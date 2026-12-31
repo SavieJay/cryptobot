@@ -81,6 +81,8 @@ test('a lopsided field is faded or followed and an even one goes with the trend'
   assert.equal(chooseSide({ long: 20, short: 0 }, -0.7).side, -1);
   assert.equal(chooseSide({ long: 1114, short: 100 }, -1, 'follow').side, 1);
   assert.equal(chooseSide({ long: 10, short: 400 }, 1, 'follow').side, -1);
+  assert.equal(chooseSide({ long: 700, short: 300 }, -1, 'follow').side, 1);
+  assert.equal(chooseSide({ long: 520, short: 480 }, -1, 'follow').side, -1);
 });
 
 test('each bot keeps to its own coin and an unknown one is refused', async () => {

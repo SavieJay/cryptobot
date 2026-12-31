@@ -6,7 +6,7 @@
 // exactly when the leaders give ground. With no lopsided field the 12-hour trend decides.
 
 export const COINS = ['zec', 'near', 'hype', 'uni', 'aave'];
-const LOPSIDED = 0.85;
+const LOPSIDED = { fade: 0.85, follow: 0.6 }; // a crowd is only worth fading when nearly everyone is in it
 const MIN_CROWD = 100;
 
 export const symbolOf = (slug) => `${slug.toUpperCase()}-PERP.HYPERLIQUID`;
@@ -26,10 +26,11 @@ export function measure(points) {
 /** +1 long or -1 short, with the reason. A lopsided field of profitable bots is faded or followed; else the trend rules. */
 export function chooseSide(winners, trend, crowd = 'fade') {
   const lean = crowd === 'follow' ? 1 : -1;
+  const lopsided = LOPSIDED[crowd];
   const size = winners.long + winners.short;
   const longShare = size ? winners.long / size : 0.5;
-  if (size >= MIN_CROWD && longShare >= LOPSIDED) return { side: lean, why: `winners ${Math.round(longShare * 100)}% long` };
-  if (size >= MIN_CROWD && longShare <= 1 - LOPSIDED) return { side: -lean, why: `winners ${Math.round(100 - longShare * 100)}% short` };
+  if (size >= MIN_CROWD && longShare >= lopsided) return { side: lean, why: `winners ${Math.round(longShare * 100)}% long` };
+  if (size >= MIN_CROWD && longShare <= 1 - lopsided) return { side: -lean, why: `winners ${Math.round(100 - longShare * 100)}% short` };
   return { side: trend >= 0 ? 1 : -1, why: `12h trend ${trend.toFixed(2)} sd` };
 }
 
