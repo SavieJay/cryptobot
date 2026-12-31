@@ -8,7 +8,7 @@
 import { pathToFileURL } from 'node:url';
 import { chooseTrade, dailyVolOf, slugOf } from './market.mjs';
 import { DAYS_IN_RACE, dayCost, plan } from './planner.mjs';
-import { readHurdle } from './hurdle.mjs';
+import { readTargets } from './hurdle.mjs';
 import { Venue, perpPrice } from './venue.mjs';
 
 export const RACE = {
@@ -19,8 +19,8 @@ export const RACE = {
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const ORDER_SHARE = 0.24; // the venue takes at most 25% of equity in one opening order
-const ENTRY_ORDERS = 18; // 18 x 24% = 4.3 times equity, under the 5x cap with room for the stop
-const HURDLE_TTL = HOUR;
+const ENTRY_ORDERS = 20; // 20 x 24% = 4.8 times equity, just under the 5x cap
+const TARGETS_TTL = HOUR;
 const REPRICE = 0.0015; // move a resting exit only when its price is off by more than this
 
 const isoDay = (time) => new Date(time).toISOString().slice(0, 10);
@@ -52,15 +52,15 @@ export function priceForReturn({ open, equity, qty, mark }, dayReturn) {
 
 export class Bot {
   constructor({ venue, handle, dryRun = false }) {
-    Object.assign(this, { venue, handle, dryRun, hurdle: null, hurdleAt: 0 });
+    Object.assign(this, { venue, handle, dryRun, targets: null, targetsAt: 0 });
   }
 
-  async currentHurdle(now, daysStarted) {
-    if (!this.hurdle || now - this.hurdleAt > HURDLE_TTL) {
-      this.hurdle = await readHurdle({ slug: RACE.slug, daysStarted });
-      this.hurdleAt = now;
+  async currentTargets(now, daysStarted) {
+    if (!this.targets || now - this.targetsAt > TARGETS_TTL) {
+      this.targets = await readTargets({ slug: RACE.slug, daysStarted });
+      this.targetsAt = now;
     }
-    return this.hurdle;
+    return this.targets;
   }
 
   async tick(now = Date.now()) {
@@ -70,7 +70,7 @@ export class Bot {
     const equity = Number(account.equity);
     const clock = raceClock(now);
     const state = raceState(window.splits, equity, now);
-    const hurdle = await this.currentHurdle(now, DAYS_IN_RACE - clock.laterDays.length);
+    const targets = await this.currentTargets(now, DAYS_IN_RACE - clock.laterDays.length);
     const held = [...positions].sort((a, b) => Math.abs(Number(b.market_value ?? 0)) - Math.abs(Number(a.market_value ?? 0)))[0];
 
     let trade = null;
@@ -83,10 +83,10 @@ export class Bot {
       if (!trade) return 'blind';
       sigma = trade.dailyVol * ORDER_SHARE * ENTRY_ORDERS;
     }
-    const decision = plan({ ...clock, ...state, sigma: Math.max(0.02, sigma), exposed: Boolean(held) }, hurdle);
+    const decision = plan({ ...clock, ...state, sigma: Math.max(0.02, sigma), exposed: Boolean(held) }, { targets });
     log(
-      `equity ${equity.toFixed(0)} day ${pct(state.todayReturn)} hurdle ${hurdle.hurdle.toFixed(1)}`,
-      `chance ${pct(decision.chance)} -> ${decision.action}`,
+      `equity ${equity.toFixed(0)} day ${pct(state.todayReturn)} aims ${targets.map((t) => `#${t.place} at ${t.score.toFixed(1)}`).join(', ')}`,
+      `worth ${pct(decision.value)} of a top-five finish -> ${decision.action}`,
       held ? `${held.symbol} ${held.qty}` : `${trade.symbol} ${trade.side > 0 ? 'long' : 'short'} (${trade.why})`,
       `bank ${pct(decision.takeProfit)} cut ${pct(decision.stopLoss)}`,
     );

@@ -9,11 +9,12 @@ money is traded.
 
 ## How it decides
 
-The race ranks entries by MPPM (γ = 10), and only a finish above the last paid place counts. So the bot does not ask
-"what is the best trade?" but "what gives the best chance of clearing that bar from here?"
+The race ranks entries by MPPM (γ = 10), and only the place at the end counts. So the bot does not ask "what is the best
+trade?" but "what gives the best chance of the place it wants from here?"
 
-1. **The bar** (`src/hurdle.mjs`). The 50th score on the public board, restated as if that entry stopped trading, plus
-   room for the days left.
+1. **The bars** (`src/hurdle.mjs`). The 5th and 50th scores on the public board, restated as if those entries stopped
+   trading, plus room for the days left. Fifth place carries 86% of the worth. The last paid place carries the rest, so
+   it still counts once fifth is out of reach.
 2. **The plan** (`src/planner.mjs`). Each day's return spends part of a fixed budget under the scoring formula. The
    planner solves the remaining days backwards and answers: enter, hold, bank or stay out, and at which day return to
    take profit or cut. It assumes prices have no drift.
@@ -26,8 +27,9 @@ The race ranks entries by MPPM (γ = 10), and only a finish above the last paid 
 ## What to expect
 
 There is no claimed forecasting edge: 30 days of hourly data showed none worth trusting. `npm run simulate` plays the
-strategy on random prices. Starting flat with 4.5 days left, it cleared a hurdle of 10 in about 17% of races and
-finished above zero in about 22%. It uses about 4.3x leverage and most races end in a loss.
+strategy on random prices from midnight UTC on 1 January. It scored 16 or more in 13% to 21% of races and 6.6 or more in
+23% to 27%, depending on how much prices move. It uses about 4.8x leverage, cuts a day at -40%, and most races end in a
+loss.
 
 ## Run it
 

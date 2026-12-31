@@ -1,68 +1,77 @@
-// Independent check of the planner: play whole races on random prices with no drift and compare how often the final
-// score clears the hurdle with the chance the planner claimed at the start. Usage: node test/simulate.mjs [races]
-import { DAYS_IN_RACE, dayCost, mppmFromCosts, normalCdf, plan } from '../src/planner.mjs';
+// Plays the rest of the race on random prices with no drift, using the live planner, and reports where the final score
+// lands. Every setting sees the same prices. Usage: node test/simulate.mjs [seconds] [seed] [daily volatility]
+import { DAYS_IN_RACE, DEFAULTS, dayCost, mppmFromCosts, plan } from '../src/planner.mjs';
 
-const GROSS = 4.32;
-const COST_PER_SIDE = 0.0025; // fees and half-spread on 4.3x exposure, charged when each side trades
-const STEP_HOURS = 1 / 12;
-const TICK_STEPS = 6; // the bot looks every half hour here; its exits rest at the venue in between
+const GROSS = 4.8;
+const COST_PER_SIDE = 0.0028; // fees and half-spread at 4.8x, charged when each side trades
+const STEP = 1 / 12; // hours
+const FIRST_LOOK = 4; // steps after midnight
+const LOOK_EVERY = 48; // four hours; the exits rest at the venue in between
+const LIQUIDATED = 0.13; // share of the day's opening equity left when the venue would step in
 
-function gaussian() {
-  return Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random());
+function random(seed) {
+  let a = seed;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
-export function race({ dailyVol, days, flatDays, hurdle }) {
+export function race({ seed, dailyVol, days, spent: before, options }) {
+  const next = random(seed);
   const sigma = dailyVol * GROSS;
-  let spent = flatDays;
-  let trades = 0;
-  let first = null;
+  let spent = before;
   for (let d = 0; d < days.length; d += 1) {
     let equity = 1; // relative to the day's open
-    let position = 0; // units of a coin priced at `price`, signed
+    let position = 0;
     let price = 1;
     let exits = null;
-    const side = Math.random() < 0.5 ? 1 : -1;
-    const steps = Math.round(days[d] / STEP_HOURS);
+    const side = next() < 0.5 ? 1 : -1;
     const close = () => {
       equity *= 1 - COST_PER_SIDE;
       position = 0;
       exits = null;
     };
-    for (let s = 0; s < steps; s += 1) {
-      if (s % TICK_STEPS === 0) {
-        const exposed = position !== 0;
-        const state = { spent, todayReturn: equity - 1, hoursLeft: days[d] - s * STEP_HOURS, laterDays: days.slice(d + 1) };
-        const decision = plan({ ...state, sigma, exposed }, hurdle);
-        first ??= decision.chance;
+    for (let s = 0; s < Math.round(days[d] / STEP); s += 1) {
+      if (s >= FIRST_LOOK && (s - FIRST_LOOK) % LOOK_EVERY === 0) {
+        const state = { spent, todayReturn: equity - 1, hoursLeft: days[d] - s * STEP, laterDays: days.slice(d + 1) };
+        const decision = plan({ ...state, sigma, exposed: position !== 0 }, options);
         if (decision.action === 'exit') close();
         if (decision.action === 'enter') {
           equity *= 1 - COST_PER_SIDE;
           position = (side * GROSS * equity) / price;
-          trades += 1;
         }
         if (position) exits = decision;
       }
-      const next = price * Math.exp(dailyVol * Math.sqrt(STEP_HOURS / 24) * gaussian() - (dailyVol ** 2 * STEP_HOURS) / 48);
-      equity += position * (next - price);
-      price = next;
+      const gaussian = Math.sqrt(-2 * Math.log(1 - next())) * Math.cos(2 * Math.PI * next());
+      const moved = price * Math.exp(dailyVol * Math.sqrt(STEP / 24) * gaussian - (dailyVol ** 2 * STEP) / 48);
+      equity += position * (moved - price);
+      price = moved;
       if (position && exits && (equity - 1 <= exits.stopLoss || (exits.takeProfit !== null && equity - 1 >= exits.takeProfit))) close();
-      if (equity <= 0.05) return { chance: 0, first, trades, score: -100 };
+      if (equity <= LIQUIDATED) return -100;
     }
     spent += dayCost(equity - 1);
   }
-  const score = mppmFromCosts(spent, DAYS_IN_RACE);
-  return { chance: normalCdf((score - hurdle.hurdle) / hurdle.hurdleSd), first, trades, score };
+  return mppmFromCosts(spent, DAYS_IN_RACE);
 }
 
-const races = Number(process.argv[2]) || 400;
-const hurdle = { hurdle: 10, hurdleSd: 2.9 };
-for (const dailyVol of [0.045, 0.06]) {
-  const results = Array.from({ length: races }, () => race({ dailyVol, days: [12.5, 24, 24, 24, 21.9], flatDays: 3, hurdle }));
-  const mean = (pick) => results.reduce((sum, r) => sum + pick(r), 0) / races;
-  const won = mean((r) => r.chance);
-  const error = Math.sqrt(mean((r) => (r.chance - won) ** 2) / races);
-  console.log(
-    `daily vol ${dailyVol}: planner says ${(100 * results[0].first).toFixed(1)}%, simulated ${(100 * won).toFixed(1)}% +/- ${(100 * error).toFixed(1)}`,
-    `| score above 0: ${(100 * mean((r) => (r.score > 0 ? 1 : 0))).toFixed(0)}%, trades a race: ${mean((r) => r.trades).toFixed(1)}`,
-  );
+const [seconds = 40, seed = 1, dailyVol = 0.06] = process.argv.slice(2).map(Number);
+const [top, paid] = DEFAULTS.targets;
+const settings = {
+  'as shipped': {},
+  'fifth place only': { targets: [{ ...top, worth: 1 }] },
+  'last paid place only': { targets: [{ ...paid, worth: 1 }] },
+};
+const scores = Object.fromEntries(Object.keys(settings).map((name) => [name, []]));
+// Midnight before the fifth split: three flat days and one of +5.05% are behind the bot.
+const start = { dailyVol, days: [24, 24, 24, 21.9], spent: 3 + dayCost(0.0505) };
+const until = Date.now() + seconds * 1000;
+for (let i = 0; Date.now() < until; i += 1) {
+  for (const [name, options] of Object.entries(settings)) scores[name].push(race({ ...start, seed: seed * 100_003 + i, options }));
+}
+for (const [name, list] of Object.entries(scores)) {
+  const share = (bar) => `${((100 * list.filter((score) => score >= bar).length) / list.length).toFixed(1)}%`;
+  console.log(`vol ${dailyVol} | ${name.padEnd(20)} | ${list.length} races |`, [5, 6.6, 10, 14, 16, 18, 20].map((bar) => `>=${bar}: ${share(bar)}`).join('  '));
 }

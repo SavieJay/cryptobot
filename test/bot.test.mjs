@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { bindId } from '../src/bind.mjs';
 import { Bot, priceForReturn, raceClock, raceState } from '../src/bot.mjs';
-import { hurdleFrom } from '../src/hurdle.mjs';
+import { targetFrom } from '../src/hurdle.mjs';
 import { chooseSide, measure } from '../src/market.mjs';
 import { dayCost, mppmFromCosts, plan } from '../src/planner.mjs';
 import { Venue, perpPrice } from '../src/venue.mjs';
@@ -32,19 +32,29 @@ test('days the bot was not there cost the same as flat days', () => {
   assert.ok(Math.abs(state.todayReturn - 0.1) < 1e-12);
 });
 
+const lastPaid = { targets: [{ place: 50, score: 10, sd: 2.9, worth: 1 }] };
+
 test('the planner banks a big day, takes risk when behind and never plans past the loss limit', () => {
   const base = { spent: 3, hoursLeft: 12, laterDays: [24, 24, 24, 21.9], sigma: 0.26 };
   assert.equal(plan({ ...base, todayReturn: 0, exposed: false }).action, 'enter');
-  assert.equal(plan({ ...base, todayReturn: 0.2, exposed: true }).action, 'exit');
-  assert.equal(plan({ ...base, todayReturn: 0.2, exposed: false }).action, 'flat');
+  assert.equal(plan({ ...base, todayReturn: 0.6, exposed: true }).action, 'exit');
+  assert.equal(plan({ ...base, todayReturn: 0.6, exposed: false }).action, 'flat');
   const held = plan({ ...base, todayReturn: 0, exposed: true });
-  assert.ok(held.takeProfit > 0 && held.stopLoss >= -0.2 && held.stopLoss < 0);
+  assert.ok(held.takeProfit > 0 && held.stopLoss >= -0.4 && held.stopLoss < 0);
+});
+
+test('a higher place is played for with a larger gain, and out of reach the last paid place still counts', () => {
+  const base = { spent: 3.6, todayReturn: 0, hoursLeft: 24, laterDays: [24, 24, 21.9], sigma: 0.3, exposed: false };
+  assert.ok(plan(base).takeProfit > plan(base, lastPaid).takeProfit + 0.03);
+  const late = plan({ ...base, spent: 6.6, hoursLeft: 20, laterDays: [] });
+  assert.equal(late.action, 'enter');
+  assert.ok(late.value > 0.02 && late.value < 0.14, String(late.value));
 });
 
 test('a sure place is not gambled away', () => {
-  const calm = plan({ spent: 2, todayReturn: 0.1, hoursLeft: 3, laterDays: [], sigma: 0.26, exposed: false }, { hurdle: 10, hurdleSd: 1 });
+  const calm = plan({ spent: 2, todayReturn: 0.1, hoursLeft: 3, laterDays: [], sigma: 0.26, exposed: false }, { targets: [{ place: 50, score: 10, sd: 1, worth: 1 }] });
   assert.equal(calm.action, 'flat');
-  assert.ok(calm.chance > 0.99);
+  assert.ok(calm.value > 0.99);
 });
 
 test('an exit price gives back the return it was asked for, long and short', () => {
@@ -75,11 +85,12 @@ test('volatility is read per day from 15-minute prices', () => {
   assert.ok(Math.abs(measure(points).dailyVol - 0.005 * Math.sqrt(96)) < 1e-9);
 });
 
-test('the hurdle restates the board as if the 50th entry stopped trading', () => {
-  const { hurdle, hurdleSd } = hurdleFrom(14, 4);
-  assert.ok(Math.abs(hurdle - 10) < 0.1, String(hurdle));
-  assert.ok(Math.abs(hurdleSd - 2.9) < 1e-9);
-  assert.ok(Math.abs(hurdleFrom(14, 8).hurdle - 14) < 1e-9);
+test('a target restates the board as if that entry stopped trading, plus its drift', () => {
+  const aim = { place: 5, worth: 0.86, drift: 0.6, spread: 0.6 };
+  const { score, sd } = targetFrom(41.3, 4, aim);
+  assert.ok(Math.abs(score - (15.6 + 2.4)) < 0.1, String(score));
+  assert.ok(Math.abs(sd - 2.9) < 1e-9);
+  assert.ok(Math.abs(targetFrom(41.3, 8, aim).score - 41.3) < 1e-9);
 });
 
 test('the bind id has the form the grader checks', () => {
@@ -120,14 +131,14 @@ function fakeVenue({ equity = 100000, positions = [], splits = [] } = {}) {
 }
 
 const noon = Date.parse('2026-12-31T12:00:00Z');
-const settled = { hurdle: { hurdle: 10, hurdleSd: 2.9 }, hurdleAt: noon };
+const settled = { targets: lastPaid.targets, targetsAt: noon };
 
 test('a flat bot enters short against a long field, tags every order and covers the position', async () => {
   const fake = fakeVenue();
   const bot = Object.assign(new Bot({ venue: fake.venue, handle: 'h' }), settled);
   assert.equal(await bot.tick(noon), 'enter');
   const entries = fake.sent.filter((o) => o.type === 'market');
-  assert.equal(entries.length, 18);
+  assert.equal(entries.length, 20);
   assert.ok(entries.every((o) => o.side === 'sell' && Number(o.notional) <= 25000));
   assert.ok(fake.sent.every((o) => /^mf1\.abcdef12\.\d+$/.test(o.client_order_id)));
   assert.equal(new Set(fake.sent.map((o) => o.client_order_id)).size, fake.sent.length);

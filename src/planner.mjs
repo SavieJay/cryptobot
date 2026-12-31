@@ -3,18 +3,21 @@
 // The race scores a week of daily returns r_t with
 //   MPPM = (365 / (1 - 10)) * ln(mean over days of ((1 + r_t) / (1 + rf_t))^(1 - 10))
 // so each day spends a "cost" g = (1 + r)^-9 from a fixed budget: a flat day costs 1, a +10% day costs 0.42 and a
-// -10% day costs 2.58. Only a finish above the last paid place is worth anything, so the planner maximises the
-// chance that the final MPPM clears an uncertain hurdle, treating prices as a fair game (no drift is assumed).
+// -10% day costs 2.58. Places are what count, so the planner maximises the expected worth of the final MPPM: each
+// target place adds its worth once its uncertain bar is cleared. Prices are a fair game (no drift is assumed).
 
 export const DAYS_IN_RACE = 8;
 const GAMMA_EXPONENT = 9;
 const ANNUAL = 365 / GAMMA_EXPONENT;
 
 export const DEFAULTS = {
-  hurdle: 10, // expected final MPPM of the last paid place
-  hurdleSd: 3, // how unsure that estimate is
-  roundTripCost: 0.0055, // equity fraction paid to enter and leave at full exposure (fees and spread)
-  maxLoss: 0.2, // deepest loss of the day's opening equity ever planned for
+  // Expected final MPPM of each place aimed at, how unsure that is, and what clearing it adds (1 in all).
+  targets: [
+    { place: 5, score: 18, sd: 2.9, worth: 0.86 },
+    { place: 50, score: 6.6, sd: 2.1, worth: 0.14 },
+  ],
+  roundTripCost: 0.0061, // equity fraction paid to enter and leave at full exposure (fees and spread)
+  maxLoss: 0.4, // deepest loss of the day's opening equity ever planned for
   stepsPerDay: 48,
 };
 
@@ -36,10 +39,10 @@ export function normalCdf(z) {
   return z >= 0 ? 1 - tail : tail;
 }
 
-const E_MIN = -0.5; // log equity relative to the day's open
+const E_MIN = -0.8; // log equity relative to the day's open
 const E_STEP = 0.01;
-const E_COUNT = 121;
-const X_STEP = 0.05; // spent budget
+const E_COUNT = 171;
+const X_STEP = 0.025; // spent budget
 const logEquityAt = (i) => E_MIN + i * E_STEP;
 
 function interpolate(values, position) {
@@ -101,7 +104,8 @@ function futureValues({ laterDays, sigma, options }) {
 }
 
 function solveFuture({ laterDays, sigma, options }) {
-  const reward = (spent) => normalCdf((mppmFromCosts(spent) - options.hurdle) / options.hurdleSd);
+  const reward = (spent) =>
+    options.targets.reduce((sum, { score, sd, worth }) => sum + worth * normalCdf((mppmFromCosts(spent) - score) / sd), 0);
   const size = Math.ceil((DAYS_IN_RACE * 1.6) / X_STEP);
   let value = Float64Array.from({ length: size }, (_, i) => reward(Math.max(1e-6, i * X_STEP)));
   for (const hours of [...laterDays].reverse()) {
@@ -141,15 +145,15 @@ export function plan({ spent, todayReturn, hoursLeft, laterDays, sigma, exposed 
   });
   const here = (Math.log(1 + todayReturn) - E_MIN) / E_STEP;
   const index = Math.min(E_COUNT - 1, Math.max(0, Math.round(here)));
-  const chance = interpolate(exposed ? day.exposed : day.flat, here);
+  const value = interpolate(exposed ? day.exposed : day.flat, here);
 
   if (!exposed) {
     // Enter only when exposure beats staying flat for good by more than lattice noise.
-    const enter = day.holds[index] === 1 && chance > interpolate(day.stay, here) + 0.002;
-    return { action: enter ? 'enter' : 'flat', chance, ...bounds(day.holds, index, options.maxLoss) };
+    const enter = day.holds[index] === 1 && value > interpolate(day.stay, here) + 0.002;
+    return { action: enter ? 'enter' : 'flat', value, ...bounds(day.holds, index, options.maxLoss) };
   }
-  if (!day.holds[index]) return { action: 'exit', chance, takeProfit: null, stopLoss: null };
-  return { action: 'hold', chance, ...bounds(day.holds, index, options.maxLoss) };
+  if (!day.holds[index]) return { action: 'exit', value, takeProfit: null, stopLoss: null };
+  return { action: 'hold', value, ...bounds(day.holds, index, options.maxLoss) };
 }
 
 /** Nearest day returns above and below `index` at which holding stops being worth it. */
