@@ -1,0 +1,48 @@
+# Runs one check of the paper-trading bot every ten minutes until the race ends on 2027-01-04 at 21:54 UTC.
+# It runs the submitted commit, whatever is on the branch, so the order tags keep matching the entry.
+# The stop and take-profit rest at predicted.gg, so a late or skipped run leaves the position covered.
+name: Race bot
+
+on:
+  schedule:
+    - cron: '3,13,23,33,43,53 * 31 12 *'
+    - cron: '3,13,23,33,43,53 * 1-4 1 *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: race-bot
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 3f4da4471f60adec30da1bf7e59a52680fb682c7
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Run one check
+        env:
+          CT_API_KEY: ${{ secrets.CT_API_KEY }}
+          PREDICTED_AGENT_HANDLE: hurdle-rate-perps
+          RACE_COMMIT8: 3f4da447
+          ONCE: '1'
+        run: |
+          if [ -z "$CT_API_KEY" ]; then
+            echo "::warning::The CT_API_KEY secret is not set yet, so the bot did not run."
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            node src/bot.mjs 2>&1 | tee check.log
+            grep -q 'tick failed' check.log || exit 0
+            sleep 10
+          done
+          echo "::error::Three checks in a row failed. See the lines above."
+          exit 1
