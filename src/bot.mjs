@@ -5,6 +5,7 @@
 //   TICK_SECONDS   seconds between ticks (default 120)
 //   ONCE=1         run a single tick, for cron
 //   DRY_RUN=1      print the plan and send nothing
+//   BUILD_MINUTES  longest time one tick spends building a position in a thin coin (default 7)
 import { pathToFileURL } from 'node:url';
 import { chooseTrade, dailyVolOf, slugOf } from './market.mjs';
 import { DAYS_IN_RACE, dayCost, plan } from './planner.mjs';
@@ -20,7 +21,10 @@ export const RACE = {
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const ORDER_SHARE = 0.24; // the venue takes at most 25% of equity in one opening order
-const ENTRY_ORDERS = 20; // 20 x 24% = 4.8 times equity, just under the 5x cap
+const TARGET_GROSS = 4.8; // times equity, just under the 5x cap
+const TOP_UP_UNDER = 0.85 * TARGET_GROSS; // a position smaller than this was cut short, or has room after a gain
+const MAX_BUILD_ORDERS = 60;
+const CAP_PAUSE = 21_000; // three tries a minute, the venue's steady order rate
 const TARGETS_TTL = HOUR;
 const REPRICE = 0.0015; // move a resting exit only when its price is off by more than this
 
@@ -51,9 +55,11 @@ export function priceForReturn({ open, equity, qty, mark }, dayReturn) {
   return mark + (open * (1 + dayReturn) - equity) / qty;
 }
 
+const grossOf = (position, equity) => (position ? Math.abs(Number(position.qty) * Number(position.mark_price)) / equity : 0);
+
 export class Bot {
-  constructor({ venue, handle, strategy = {}, dryRun = false }) {
-    Object.assign(this, { venue, handle, strategy, dryRun, targets: null, targetsAt: 0 });
+  constructor({ venue, handle, strategy = {}, dryRun = false, buildMs = 7 * 60_000, clock = Date.now }) {
+    Object.assign(this, { venue, handle, strategy, dryRun, buildMs, clock, targets: null, targetsAt: 0 });
   }
 
   async currentTargets(now, daysStarted) {
@@ -76,43 +82,64 @@ export class Bot {
 
     let trade = null;
     let sigma;
+    const gross = grossOf(held, equity);
     if (held) {
-      const gross = Math.abs(Number(held.market_value ?? held.cost_basis)) / equity;
-      sigma = gross * (await dailyVolOf(this.venue, slugOf(held.symbol)));
+      // A position that was cut short is planned at the size it is being built up to.
+      sigma = Math.max(gross, TARGET_GROSS) * (await dailyVolOf(this.venue, slugOf(held.symbol)));
     } else {
       trade = await chooseTrade(this.venue, this.strategy);
       if (!trade) return 'blind';
-      sigma = trade.dailyVol * ORDER_SHARE * ENTRY_ORDERS;
+      sigma = trade.dailyVol * TARGET_GROSS;
     }
     const decision = plan({ ...clock, ...state, sigma: Math.max(0.02, sigma), exposed: Boolean(held) }, { targets });
     log(
       `equity ${equity.toFixed(0)} day ${pct(state.todayReturn)} aims ${targets.map((t) => `#${t.place} at ${t.score.toFixed(1)}`).join(', ')}`,
       `worth ${pct(decision.value)} of a top-five finish -> ${decision.action}`,
-      held ? `${held.symbol} ${held.qty}` : `${trade.symbol} ${trade.side > 0 ? 'long' : 'short'} (${trade.why})`,
+      held ? `${held.symbol} ${held.qty} (${gross.toFixed(1)}x)` : `${trade.symbol} ${trade.side > 0 ? 'long' : 'short'} (${trade.why})`,
       `bank ${pct(decision.takeProfit)} cut ${pct(decision.stopLoss)}`,
     );
     if (this.dryRun) return decision.action;
 
-    if (decision.action === 'enter') await this.enter(trade, equity);
+    if (decision.action === 'enter') {
+      await this.clearOrders();
+      await this.build(trade, state.open, decision);
+    }
+    if (decision.action === 'hold' && gross < TOP_UP_UNDER) {
+      await this.build({ symbol: held.symbol, side: Math.sign(Number(held.qty)) }, state.open, decision);
+    }
     if (decision.action === 'exit') await this.leave(positions);
     if (decision.action === 'flat') await this.clearOrders();
     if (decision.action === 'enter' || decision.action === 'hold') await this.protect(state.open, decision);
     return decision.action;
   }
 
-  /** Build the position in equal slices, each inside the venue's size cap. */
-  async enter(trade, equity) {
-    await this.clearOrders();
-    const notional = (equity * ORDER_SHARE).toFixed(2);
-    for (let slice = 0; slice < ENTRY_ORDERS; slice += 1) {
+  /**
+   * Bring the position up to TARGET_GROSS in slices, each inside the venue's size cap. The venue also lets an agent open
+   * only so much a minute (a tenth of the traded volume, or the shown book), so a thin coin is built up minute by minute,
+   * under cover, until the size is reached or the time is up. The next tick carries on from there.
+   */
+  async build({ symbol, side }, open, decision) {
+    const until = this.clock() + this.buildMs;
+    let covered = false;
+    for (let sent = 0; sent < MAX_BUILD_ORDERS; sent += 1) {
+      const equity = Number((await this.venue.account()).equity);
+      const gross = grossOf((await this.venue.positions()).find((p) => p.symbol === symbol), equity);
+      const share = Math.min(ORDER_SHARE, TARGET_GROSS - gross);
+      if (share < 0.02) break;
       try {
-        await this.venue.order({ symbol: trade.symbol, side: trade.side > 0 ? 'buy' : 'sell', type: 'market', notional });
+        await this.venue.order({ symbol, side: side > 0 ? 'buy' : 'sell', type: 'market', notional: (equity * share).toFixed(2) });
+        await this.venue.wait(600); // fills come 250 ms after an order is taken
       } catch (error) {
-        log(`entry stopped after ${slice} slices: ${error.message}`);
-        break;
+        if (error.reason !== 'volume_cap' || this.clock() + CAP_PAUSE > until) {
+          log(`building stopped at ${gross.toFixed(2)}x: ${error.message}`);
+          break;
+        }
+        if (!covered && gross > 0) await this.protect(open, decision);
+        covered = true;
+        await this.venue.wait(CAP_PAUSE);
       }
     }
-    await this.venue.wait(3000); // fills come 250 ms after an order is taken
+    await this.venue.wait(2000);
   }
 
   async leave(positions) {
@@ -143,8 +170,9 @@ export class Bot {
       const guard = Number(position.liquidation_price) * (1 + 0.012 * Math.sign(qty));
       stop = qty > 0 ? Math.max(stop, guard) : Math.min(stop, guard);
     }
-    const wanted = [{ type: 'stop', field: 'stop_price', price: stop }];
-    if (takeProfit !== null) wanted.push({ type: 'limit', field: 'limit_price', price: priceForReturn(at, takeProfit) });
+    const wanted = [];
+    if (stop > 0) wanted.push({ type: 'stop', field: 'stop_price', price: stop }); // a small long cannot lose that much
+    if (takeProfit !== null && priceForReturn(at, takeProfit) > 0) wanted.push({ type: 'limit', field: 'limit_price', price: priceForReturn(at, takeProfit) });
 
     const size = String(position.qty).replace('-', '');
     const resting = await this.venue.openOrders();
@@ -174,7 +202,7 @@ function setting(name, pattern = /./) {
 async function main() {
   const venue = new Venue({ key: setting('CT_API_KEY'), commit8: setting('RACE_COMMIT8', /^[0-9a-f]{8}$/) });
   const handle = setting('PREDICTED_AGENT_HANDLE');
-  const bot = new Bot({ venue, handle, strategy: strategyFor(handle), dryRun: process.env.DRY_RUN === '1' });
+  const bot = new Bot({ venue, handle, strategy: strategyFor(handle), dryRun: process.env.DRY_RUN === '1', buildMs: 60_000 * (Number(process.env.BUILD_MINUTES) || 7) });
   const seconds = Math.max(30, Number(process.env.TICK_SECONDS) || 120);
   for (;;) {
     let result = 'error';

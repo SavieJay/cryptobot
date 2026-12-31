@@ -112,7 +112,9 @@ test('the bind id has the form the grader checks', () => {
 });
 
 /** A venue in memory: fills market orders at the mark and rests the others. */
-function fakeVenue({ equity = 100000, positions = [], splits = [] } = {}) {
+function fakeVenue({ equity = 100000, positions = [], splits = [], capAMinute = Infinity } = {}) {
+  let now = 0;
+  let used = 0;
   const orders = [{ id: 'bind', client_order_id: 'mf1:bind', status: 'accepted' }];
   const sent = [];
   const answer = (body) => ({ ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify(body) });
@@ -120,6 +122,13 @@ function fakeVenue({ equity = 100000, positions = [], splits = [] } = {}) {
     const path = url.replace('https://api.predicted.gg', '');
     if (method === 'POST') {
       const order = { id: `ord_${sent.length}`, status: 'accepted', ...JSON.parse(body) };
+      if (Number(order.stop_price ?? 1) <= 0) throw new Error('stop_price must be above zero');
+      if (order.type === 'market' && order.position_effect !== 'close') {
+        const room = capAMinute * (Math.floor(now / 60_000) + 1) - used;
+        if (room < 1) return { ...answer({ code: 'order_refused', message: 'cap', details: { reason: 'volume_cap' } }), ok: false, status: 422 };
+        order.notional = String(Math.min(room, Number(order.notional)));
+        used += Number(order.notional);
+      }
       sent.push(order);
       if (order.type !== 'market') orders.push(order);
       else if (order.position_effect === 'close') positions.length = 0;
@@ -140,8 +149,11 @@ function fakeVenue({ equity = 100000, positions = [], splits = [] } = {}) {
     if (path.includes('/prices')) return answer({ points: Array.from({ length: 400 }, (_, i) => ({ price: String(1000 + (i % 2) * 6) })) });
     return answer({ stats: { winners: { long: 900, short: 50 } } });
   };
-  const venue = new Venue({ key: 'k', commit8: 'abcdef12', fetcher, wait: async () => {} });
-  return { venue, sent, orders, positions };
+  const wait = async (ms) => {
+    now += ms;
+  };
+  const venue = new Venue({ key: 'k', commit8: 'abcdef12', fetcher, wait });
+  return { venue, sent, orders, positions, clock: () => now };
 }
 
 const noon = Date.parse('2026-12-31T12:00:00Z');
@@ -165,6 +177,20 @@ test('a flat bot enters short against a long field, tags every order and covers 
   const before = fake.sent.length;
   assert.equal(await bot.tick(noon + 120_000), 'hold');
   assert.equal(fake.sent.length, before, 'exits already in place are left alone');
+});
+
+test('a thin coin is built up under cover, and the next tick carries on', async () => {
+  const fake = fakeVenue({ capAMinute: 30_000 });
+  const bot = Object.assign(new Bot({ venue: fake.venue, handle: 'h', clock: fake.clock, buildMs: 5 * 60_000 }), settled);
+  assert.equal(await bot.tick(noon), 'enter');
+  const first = Math.abs(Number(fake.positions[0].qty)) * 1000;
+  assert.ok(first >= 120_000 && first <= 180_000, String(first));
+  const cover = () => fake.orders.filter((o) => o.id !== 'bind').map((o) => [o.type, Number(o.qty)]).sort();
+  assert.deepEqual(cover(), [['limit', first / 1000], ['stop', first / 1000]]);
+  assert.equal(await bot.tick(noon + 60_000), 'hold');
+  const second = Math.abs(Number(fake.positions[0].qty)) * 1000;
+  assert.ok(second > first + 100_000, String(second));
+  assert.deepEqual(cover(), [['limit', second / 1000], ['stop', second / 1000]]);
 });
 
 test('a bot far ahead on the day closes everything but its bind order', async () => {
