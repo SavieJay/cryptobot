@@ -1,25 +1,34 @@
-# Runs one check of the paper-trading bot every ten minutes until the race ends on 2027-01-04 at 21:54 UTC.
+# Runs the paper-trading bot until the race ends on 2027-01-04 at 21:54 UTC.
+# A run checks every five minutes for five and a half hours (a job may last six), then starts the next run.
+# Start it once with "Run workflow". The hourly schedule only restarts it if a run breaks off.
+# To stop it, disable the workflow, then cancel the run in progress.
+#
 # It runs the submitted commit, whatever is on the branch, so the order tags keep matching the entry.
-# The stop and take-profit rest at predicted.gg, so a late or skipped run leaves the position covered.
+# The stop and take-profit rest at predicted.gg, so a gap between runs leaves the position covered.
 name: Race bot
 
 on:
-  schedule:
-    - cron: '3,13,23,33,43,53 * 31 12 *'
-    - cron: '3,13,23,33,43,53 * 1-4 1 *'
   workflow_dispatch:
+  schedule:
+    - cron: '37 * 31 12 *'
+    - cron: '37 * 1-4 1 *'
 
-permissions:
-  contents: read
+permissions: {}
 
+# One run at a time, with at most one waiting behind it.
 concurrency:
   group: race-bot
   cancel-in-progress: false
 
+env:
+  RACE_END: '2027-01-04T21:54:00Z'
+
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 9
+    timeout-minutes: 350
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -28,21 +37,51 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Run one check
+      - name: Keep checking
         env:
           CT_API_KEY: ${{ secrets.CT_API_KEY }}
           PREDICTED_AGENT_HANDLE: hurdle-rate-perps
           RACE_COMMIT8: 3f4da447
           ONCE: '1'
+          RUN_SECONDS: '19800'
         run: |
           if [ -z "$CT_API_KEY" ]; then
-            echo "::warning::The CT_API_KEY secret is not set yet, so the bot did not run."
+            echo "::error::The CT_API_KEY secret is not set."
+            exit 1
+          fi
+          end=$(date -d "$RACE_END" +%s)
+          worked=0
+          fails=0
+          while [ "$(date +%s)" -lt "$end" ] && [ "$SECONDS" -lt "$RUN_SECONDS" ]; do
+            node src/bot.mjs 2>&1 | tee check.log
+            if grep -q 'tick failed' check.log; then
+              fails=$((fails + 1))
+              # A run that never worked has a bad key; one that did rides out half an hour of trouble.
+              if [ "$worked" -eq 0 ] && [ "$fails" -ge 3 ] || [ "$fails" -ge 30 ]; then
+                echo "::error::$fails checks in a row failed. See the lines above."
+                exit 1
+              fi
+              sleep 60
+            else
+              worked=1
+              fails=0
+              sleep 300
+            fi
+          done
+
+  next:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start the next run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(date +%s)" -ge "$(date -d "$RACE_END" +%s)" ]; then
+            echo "The race is over."
             exit 0
           fi
-          for attempt in 1 2 3; do
-            node src/bot.mjs 2>&1 | tee check.log
-            grep -q 'tick failed' check.log || exit 0
-            sleep 10
-          done
-          echo "::error::Three checks in a row failed. See the lines above."
-          exit 1
+          gh workflow run race-bot.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
