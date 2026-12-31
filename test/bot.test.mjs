@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { bindId } from '../src/bind.mjs';
-import { Bot, priceForReturn, raceClock, raceState } from '../src/bot.mjs';
+import { Bot, checkIdentity, priceForReturn, raceClock, raceState } from '../src/bot.mjs';
 import { targetFrom } from '../src/hurdle.mjs';
 import { chooseSide, measure } from '../src/market.mjs';
 import { dayCost, mppmFromCosts, plan } from '../src/planner.mjs';
@@ -204,6 +204,13 @@ test('a bot far ahead on the day closes everything but its bind order', async ()
   assert.equal(await bot.tick(noon), 'exit');
   assert.deepEqual(fake.sent.map((o) => [o.side, o.qty, o.position_effect]), [['buy', '400', 'close']]);
   assert.deepEqual(fake.orders.map((o) => o.id), ['bind']);
+});
+
+test('a key for another account is refused', () => {
+  const bound = { handle: 'a', receipt: { agent_id: 'agt_a' } };
+  assert.doesNotThrow(() => checkIdentity(bound, 'a', { agent_id: 'agt_a' }));
+  assert.throws(() => checkIdentity(bound, 'a', { agent_id: 'agt_b' }), /another account/);
+  assert.throws(() => checkIdentity(bound, 'b', { agent_id: 'agt_a' }), /this commit runs a/);
 });
 
 test('a rate-limited order is sent again under the same id', async () => {

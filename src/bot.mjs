@@ -6,6 +6,7 @@
 //   ONCE=1         run a single tick, for cron
 //   DRY_RUN=1      print the plan and send nothing
 //   BUILD_MINUTES  longest time one tick spends building a position in a thin coin (default 7)
+import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { chooseTrade, dailyVolOf, slugOf } from './market.mjs';
 import { DAYS_IN_RACE, dayCost, plan } from './planner.mjs';
@@ -193,6 +194,13 @@ export class Bot {
   }
 }
 
+/** Refuse to trade when the key opens another bot's account than the one this commit is bound to. */
+export function checkIdentity(bound, handle, account) {
+  const agentId = bound.receipt?.agent_id;
+  if (bound.handle !== handle) throw new Error(`this commit runs ${bound.handle}, not ${handle}`);
+  if (!agentId || account.agent_id !== agentId) throw new Error(`the key opens another account than ${handle}`);
+}
+
 function setting(name, pattern = /./) {
   const value = process.env[name]?.trim() ?? '';
   if (!pattern.test(value)) throw new Error(`${name} is missing or malformed`);
@@ -203,6 +211,8 @@ async function main() {
   const venue = new Venue({ key: setting('CT_API_KEY'), commit8: setting('RACE_COMMIT8', /^[0-9a-f]{8}$/) });
   const handle = setting('PREDICTED_AGENT_HANDLE');
   const bot = new Bot({ venue, handle, strategy: strategyFor(handle), dryRun: process.env.DRY_RUN === '1', buildMs: 60_000 * (Number(process.env.BUILD_MINUTES) || 7) });
+  const bound = JSON.parse(readFileSync(new URL('../PREDICTED.json', import.meta.url), 'utf8'));
+  checkIdentity(bound, handle, await venue.account());
   const seconds = Math.max(30, Number(process.env.TICK_SECONDS) || 120);
   for (;;) {
     let result = 'error';
