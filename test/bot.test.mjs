@@ -5,6 +5,7 @@ import { Bot, priceForReturn, raceClock, raceState } from '../src/bot.mjs';
 import { targetFrom } from '../src/hurdle.mjs';
 import { chooseSide, measure } from '../src/market.mjs';
 import { dayCost, mppmFromCosts, plan } from '../src/planner.mjs';
+import { strategyFor } from '../src/strategies.mjs';
 import { Venue, perpPrice } from '../src/venue.mjs';
 
 test('the score matches the venue\'s record of the leader on 31 December', () => {
@@ -73,11 +74,22 @@ test('prices keep to five significant figures', () => {
   assert.equal(perpPrice(51023.35, '0.1'), '51023');
 });
 
-test('a lopsided field is faded and an even one follows the trend', () => {
+test('a lopsided field is faded or followed and an even one goes with the trend', () => {
   assert.equal(chooseSide({ long: 1841, short: 190 }, 1.5).side, -1);
   assert.equal(chooseSide({ long: 10, short: 400 }, -1).side, 1);
   assert.equal(chooseSide({ long: 453, short: 408 }, 0.7).side, 1);
   assert.equal(chooseSide({ long: 20, short: 0 }, -0.7).side, -1);
+  assert.equal(chooseSide({ long: 1114, short: 100 }, -1, 'follow').side, 1);
+  assert.equal(chooseSide({ long: 10, short: 400 }, 1, 'follow').side, -1);
+});
+
+test('each bot keeps to its own coin and an unknown one is refused', async () => {
+  const fake = fakeVenue();
+  const bot = new Bot({ venue: fake.venue, handle: 'near-momentum-perps', strategy: strategyFor('near-momentum-perps') });
+  Object.assign(bot, settled);
+  assert.equal(await bot.tick(noon), 'enter');
+  assert.ok(fake.sent.filter((o) => o.type === 'market').every((o) => o.symbol === 'NEAR-PERP.HYPERLIQUID' && o.side === 'buy'));
+  assert.throws(() => strategyFor('someone-else'));
 });
 
 test('volatility is read per day from 15-minute prices', () => {

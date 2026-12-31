@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { chooseTrade, dailyVolOf, slugOf } from './market.mjs';
 import { DAYS_IN_RACE, dayCost, plan } from './planner.mjs';
 import { readTargets } from './hurdle.mjs';
+import { strategyFor } from './strategies.mjs';
 import { Venue, perpPrice } from './venue.mjs';
 
 export const RACE = {
@@ -51,8 +52,8 @@ export function priceForReturn({ open, equity, qty, mark }, dayReturn) {
 }
 
 export class Bot {
-  constructor({ venue, handle, dryRun = false }) {
-    Object.assign(this, { venue, handle, dryRun, targets: null, targetsAt: 0 });
+  constructor({ venue, handle, strategy = {}, dryRun = false }) {
+    Object.assign(this, { venue, handle, strategy, dryRun, targets: null, targetsAt: 0 });
   }
 
   async currentTargets(now, daysStarted) {
@@ -79,7 +80,7 @@ export class Bot {
       const gross = Math.abs(Number(held.market_value ?? held.cost_basis)) / equity;
       sigma = gross * (await dailyVolOf(this.venue, slugOf(held.symbol)));
     } else {
-      trade = await chooseTrade(this.venue);
+      trade = await chooseTrade(this.venue, this.strategy);
       if (!trade) return 'blind';
       sigma = trade.dailyVol * ORDER_SHARE * ENTRY_ORDERS;
     }
@@ -172,7 +173,8 @@ function setting(name, pattern = /./) {
 
 async function main() {
   const venue = new Venue({ key: setting('CT_API_KEY'), commit8: setting('RACE_COMMIT8', /^[0-9a-f]{8}$/) });
-  const bot = new Bot({ venue, handle: setting('PREDICTED_AGENT_HANDLE'), dryRun: process.env.DRY_RUN === '1' });
+  const handle = setting('PREDICTED_AGENT_HANDLE');
+  const bot = new Bot({ venue, handle, strategy: strategyFor(handle), dryRun: process.env.DRY_RUN === '1' });
   const seconds = Math.max(30, Number(process.env.TICK_SECONDS) || 120);
   for (;;) {
     let result = 'error';

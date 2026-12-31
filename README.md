@@ -21,7 +21,9 @@ trade?" but "what gives the best chance of the place it wants from here?"
 3. **The trade** (`src/market.mjs`). The most volatile of a few liquid perps. When the bots in profit on it nearly all
    lean one way, the bot takes the other side, since copying the leaders cannot catch them. Otherwise it follows the
    12-hour trend.
-4. **Cover** (`src/bot.mjs`). A stop and a take-profit rest at the venue, so the position is covered while the bot is
+4. **Several bots** (`src/strategies.mjs`). Four bots share the planner and differ in coin and in how they treat the crowd.
+   `PREDICTED.json` names the one this commit runs.
+5. **Cover** (`src/bot.mjs`). A stop and a take-profit rest at the venue, so the position is covered while the bot is
    offline. The stop always sits inside the liquidation price.
 
 ## What to expect
