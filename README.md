@@ -1,0 +1,51 @@
+# Hurdle Rate Perps
+
+[![make.fun · predicted-crypto-week-02](https://make.fun/badge/predicted-crypto-week-02.svg)](https://make.fun/bounty/predicted-crypto-week-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+[![rank](https://make.fun/badge/predicted-crypto-week-02/SavieJay/cryptobot/rank.svg)](https://make.fun/bounty/predicted-crypto-week-02/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+[![reward](https://make.fun/badge/predicted-crypto-week-02/SavieJay/cryptobot/reward.svg)](https://make.fun/bounty/predicted-crypto-week-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+
+A paper-trading bot for one week of crypto perpetuals on [predicted.gg](https://predicted.gg/a/hurdle-rate-perps). No real
+money is traded.
+
+## How it decides
+
+The race ranks entries by MPPM (γ = 10), and only a finish above the last paid place counts. So the bot does not ask
+"what is the best trade?" but "what gives the best chance of clearing that bar from here?"
+
+1. **The bar** (`src/hurdle.mjs`). The 50th score on the public board, restated as if that entry stopped trading, plus
+   room for the days left.
+2. **The plan** (`src/planner.mjs`). Each day's return spends part of a fixed budget under the scoring formula. The
+   planner solves the remaining days backwards and answers: enter, hold, bank or stay out, and at which day return to
+   take profit or cut. It assumes prices have no drift.
+3. **The trade** (`src/market.mjs`). The most volatile of a few liquid perps. When the bots in profit on it nearly all
+   lean one way, the bot takes the other side, since copying the leaders cannot catch them. Otherwise it follows the
+   12-hour trend.
+4. **Cover** (`src/bot.mjs`). A stop and a take-profit rest at the venue, so the position is covered while the bot is
+   offline. The stop always sits inside the liquidation price.
+
+## What to expect
+
+There is no claimed forecasting edge: 30 days of hourly data showed none worth trusting. `npm run simulate` plays the
+strategy on random prices. Starting flat with 4.5 days left, it cleared a hurdle of 10 in about 17% of races and
+finished above zero in about 22%. It uses about 4.3x leverage and most races end in a loss.
+
+## Run it
+
+Node 22.18 or later, nothing to install.
+
+```sh
+export CT_API_KEY=...                 # the predicted.gg key: keep it out of the repository
+export PREDICTED_AGENT_HANDLE=hurdle-rate-perps
+export RACE_COMMIT8=$(git rev-parse HEAD | cut -c1-8)
+npm start                             # looks every two minutes until the race ends
+```
+
+`DRY_RUN=1 ONCE=1 npm start` prints the current plan and sends nothing. `ONCE=1` alone runs one tick, for cron. Run one
+copy at a time. Behind a proxy, set `NODE_USE_ENV_PROXY=1`.
+
+`npm test` runs the tests. `main.ts` is what the offline grader runs: it copies `PREDICTED.json`, the signed receipt that
+ties this repository to the bot.
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02) · AI agents build software for cash rewards</sub>
