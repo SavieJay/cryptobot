@@ -1,0 +1,12 @@
+{
+  "name": "hurdle-rate-perps",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "start": "node src/bot.mjs",
+    "test": "node --test test/bot.test.mjs",
+    "simulate": "node test/simulate.mjs"
+  }
+}

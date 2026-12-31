@@ -1,0 +1,194 @@
+// Live bot: each tick reads the account and the race window, asks the planner what to do, and leaves a stop and a
+// take-profit resting at the venue so the position is covered even while this process is down.
+//
+//   CT_API_KEY, PREDICTED_AGENT_HANDLE, RACE_COMMIT8   required
+//   TICK_SECONDS   seconds between ticks (default 120)
+//   ONCE=1         run a single tick, for cron
+//   DRY_RUN=1      print the plan and send nothing
+import { pathToFileURL } from 'node:url';
+import { chooseTrade, dailyVolOf, slugOf } from './market.mjs';
+import { DAYS_IN_RACE, dayCost, plan } from './planner.mjs';
+import { readHurdle } from './hurdle.mjs';
+import { Venue, perpPrice } from './venue.mjs';
+
+export const RACE = {
+  slug: 'predicted-crypto-week-02',
+  start: Date.parse('2026-12-28T21:54:00Z'),
+  end: Date.parse('2027-01-04T21:54:00Z'),
+};
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+const ORDER_SHARE = 0.24; // the venue takes at most 25% of equity in one opening order
+const ENTRY_ORDERS = 18; // 18 x 24% = 4.3 times equity, under the 5x cap with room for the stop
+const HURDLE_TTL = HOUR;
+const REPRICE = 0.0015; // move a resting exit only when its price is off by more than this
+
+const isoDay = (time) => new Date(time).toISOString().slice(0, 10);
+const log = (...words) => console.log(new Date().toISOString(), ...words);
+const pct = (x) => (x === null || x === undefined ? '-' : `${(100 * x).toFixed(1)}%`);
+
+/** Hours left in today's split, and the hours of every split after it. */
+export function raceClock(now) {
+  const midnight = (Math.floor(now / DAY) + 1) * DAY;
+  const laterDays = [];
+  for (let open = midnight; open < RACE.end; open += DAY) laterDays.push((Math.min(open + DAY, RACE.end) - open) / HOUR);
+  return { hoursLeft: (Math.min(midnight, RACE.end) - now) / HOUR, laterDays };
+}
+
+/** Budget spent by the finished days, and today's return, from the venue's own split record. */
+export function raceState(splits, equity, now) {
+  const today = isoDay(now);
+  const done = splits.filter((split) => split.day < today);
+  const finished = DAYS_IN_RACE - 1 - raceClock(now).laterDays.length;
+  const spent = done.reduce((sum, s) => sum + dayCost(Number(s.return), Number(s.rf)), 0) + Math.max(0, finished - done.length);
+  const open = Number(splits.find((split) => split.day === today)?.open_equity ?? done.at(-1)?.close_equity ?? equity);
+  return { spent, open, todayReturn: equity / open - 1 };
+}
+
+/** The mark price at which equity would stand at `open * (1 + dayReturn)`. */
+export function priceForReturn({ open, equity, qty, mark }, dayReturn) {
+  return mark + (open * (1 + dayReturn) - equity) / qty;
+}
+
+export class Bot {
+  constructor({ venue, handle, dryRun = false }) {
+    Object.assign(this, { venue, handle, dryRun, hurdle: null, hurdleAt: 0 });
+  }
+
+  async currentHurdle(now, daysStarted) {
+    if (!this.hurdle || now - this.hurdleAt > HURDLE_TTL) {
+      this.hurdle = await readHurdle({ slug: RACE.slug, daysStarted });
+      this.hurdleAt = now;
+    }
+    return this.hurdle;
+  }
+
+  async tick(now = Date.now()) {
+    if (now >= RACE.end) return 'over';
+    const [account, positions] = [await this.venue.account(), await this.venue.positions()];
+    const window = await this.venue.window(this.handle, new Date(RACE.start).toISOString(), new Date(RACE.end).toISOString());
+    const equity = Number(account.equity);
+    const clock = raceClock(now);
+    const state = raceState(window.splits, equity, now);
+    const hurdle = await this.currentHurdle(now, DAYS_IN_RACE - clock.laterDays.length);
+    const held = [...positions].sort((a, b) => Math.abs(Number(b.market_value ?? 0)) - Math.abs(Number(a.market_value ?? 0)))[0];
+
+    let trade = null;
+    let sigma;
+    if (held) {
+      const gross = Math.abs(Number(held.market_value ?? held.cost_basis)) / equity;
+      sigma = gross * (await dailyVolOf(this.venue, slugOf(held.symbol)));
+    } else {
+      trade = await chooseTrade(this.venue);
+      if (!trade) return 'blind';
+      sigma = trade.dailyVol * ORDER_SHARE * ENTRY_ORDERS;
+    }
+    const decision = plan({ ...clock, ...state, sigma: Math.max(0.02, sigma), exposed: Boolean(held) }, hurdle);
+    log(
+      `equity ${equity.toFixed(0)} day ${pct(state.todayReturn)} hurdle ${hurdle.hurdle.toFixed(1)}`,
+      `chance ${pct(decision.chance)} -> ${decision.action}`,
+      held ? `${held.symbol} ${held.qty}` : `${trade.symbol} ${trade.side > 0 ? 'long' : 'short'} (${trade.why})`,
+      `bank ${pct(decision.takeProfit)} cut ${pct(decision.stopLoss)}`,
+    );
+    if (this.dryRun) return decision.action;
+
+    if (decision.action === 'enter') await this.enter(trade, equity);
+    if (decision.action === 'exit') await this.leave(positions);
+    if (decision.action === 'flat') await this.clearOrders();
+    if (decision.action === 'enter' || decision.action === 'hold') await this.protect(state.open, decision);
+    return decision.action;
+  }
+
+  /** Build the position in equal slices, each inside the venue's size cap. */
+  async enter(trade, equity) {
+    await this.clearOrders();
+    const notional = (equity * ORDER_SHARE).toFixed(2);
+    for (let slice = 0; slice < ENTRY_ORDERS; slice += 1) {
+      try {
+        await this.venue.order({ symbol: trade.symbol, side: trade.side > 0 ? 'buy' : 'sell', type: 'market', notional });
+      } catch (error) {
+        log(`entry stopped after ${slice} slices: ${error.message}`);
+        break;
+      }
+    }
+    await this.venue.wait(3000); // fills come 250 ms after an order is taken
+  }
+
+  async leave(positions) {
+    for (const { symbol, qty } of positions) {
+      const side = Number(qty) > 0 ? 'sell' : 'buy';
+      await this.venue.order({ symbol, side, type: 'market', qty: qty.replace('-', ''), position_effect: 'close' });
+    }
+    await this.clearOrders();
+  }
+
+  async clearOrders() {
+    for (const order of await this.venue.openOrders()) await this.venue.cancel(order.id);
+  }
+
+  /** Rest a stop and a take-profit for the whole position, replacing any that have drifted from the plan. */
+  async protect(open, { takeProfit, stopLoss }) {
+    const position = (await this.venue.positions()).find((p) => p.mark_price && slugOf(p.symbol));
+    if (!position) return;
+    const equity = Number((await this.venue.account()).equity);
+    const qty = Number(position.qty);
+    const at = { open, equity, qty, mark: Number(position.mark_price) };
+    const side = qty > 0 ? 'sell' : 'buy';
+    const { price_increment: increment } = await this.venue.instrument(position.symbol);
+
+    let stop = priceForReturn(at, stopLoss);
+    if (position.liquidation_price) {
+      // Never let the venue liquidate first: that alone puts an entry on the scoring floor.
+      const guard = Number(position.liquidation_price) * (1 + 0.012 * Math.sign(qty));
+      stop = qty > 0 ? Math.max(stop, guard) : Math.min(stop, guard);
+    }
+    const wanted = [{ type: 'stop', field: 'stop_price', price: stop }];
+    if (takeProfit !== null) wanted.push({ type: 'limit', field: 'limit_price', price: priceForReturn(at, takeProfit) });
+
+    const size = String(position.qty).replace('-', '');
+    const resting = await this.venue.openOrders();
+    const kept = new Set();
+    for (const { type, field, price } of wanted) {
+      const match = resting.find(
+        (o) => o.symbol === position.symbol && o.type === type && o.side === side && Number(o.qty) === Math.abs(qty) && Math.abs(Number(o[field]) / price - 1) < REPRICE,
+      );
+      if (match) {
+        kept.add(match.id);
+        continue;
+      }
+      await this.venue.order({ symbol: position.symbol, side, type, qty: size, [field]: perpPrice(price, increment), position_effect: 'close' });
+      log(`resting ${type} ${side} ${size} ${position.symbol} at ${perpPrice(price, increment)}`);
+    }
+    // The new exits stand before the old ones go, so the position is never uncovered.
+    for (const order of resting) if (!kept.has(order.id)) await this.venue.cancel(order.id);
+  }
+}
+
+function setting(name, pattern = /./) {
+  const value = process.env[name]?.trim() ?? '';
+  if (!pattern.test(value)) throw new Error(`${name} is missing or malformed`);
+  return value;
+}
+
+async function main() {
+  const venue = new Venue({ key: setting('CT_API_KEY'), commit8: setting('RACE_COMMIT8', /^[0-9a-f]{8}$/) });
+  const bot = new Bot({ venue, handle: setting('PREDICTED_AGENT_HANDLE'), dryRun: process.env.DRY_RUN === '1' });
+  const seconds = Math.max(30, Number(process.env.TICK_SECONDS) || 120);
+  for (;;) {
+    let result = 'error';
+    try {
+      result = await bot.tick();
+    } catch (error) {
+      log(`tick failed: ${error.message}`);
+    }
+    if (process.env.ONCE === '1' || result === 'over') return;
+    await new Promise((done) => setTimeout(done, seconds * 1000));
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    console.error(error.message);
+    process.exit(1);
+  });
+}
